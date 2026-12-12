@@ -64,6 +64,8 @@ class InternalNode(Process):
         self.next_k: dict[str, int] = {g: 1 for g in self.caller_order}
         self.buffer: dict[tuple[str, int], Any] = {}  # (caller, k) -> args
         self.results: dict[tuple[str, int], Any] = {}  # (caller, k) -> result cache
+        self.done_keys: set[tuple[str, int]] = set()  # never GC'd: prevents duplicate execution
+        self.proposed_keys: set[tuple[str, int]] = set()  # prevents duplicate proposals in baseline
         self.executed_by: dict[str, dict[str, int]] = {
             g: {u: 0 for u in uids} for g, uids in self.callers.items()
         }
@@ -133,6 +135,9 @@ class InternalNode(Process):
             return
 
         if self.mode == "baseline":
+            if key in self.done_keys or key in self.proposed_keys:
+                return
+            self.proposed_keys.add(key)
             assert self.px is not None
             self.send_all(self.px.propose({"caller": msg.group, "k": msg.k, "args": msg.args}))
             self._persist()
@@ -186,8 +191,9 @@ class InternalNode(Process):
     def _step_baseline(self) -> None:
         while self.current is None and self.queue:
             caller, k, args = self.queue.pop(0)
-            if (caller, k) in self.results:
+            if (caller, k) in self.done_keys:
                 continue
+            self.done_keys.add((caller, k))
             self._start_execution(caller, k, args)
 
     def _step_optimized(self) -> None:
