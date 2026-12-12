@@ -3,11 +3,12 @@ Exposed group node (F): the group clients talk to. It always runs Paxos.
 Paxos and Learner are defined here and reused by internal_node.py.
 
 Clients send Request messages here. The group orders them with Multi-Paxos,
-skips repeated requests by (client, rid) and executes the decided log in slot
-order (f1). When f1 calls a downstream group, the node takes
-k = next_seq[callee] (1, 2, 3, ...), stores outbox[k] = args, sends Call(k)
-and runs f2 when the first Result(k) arrives. It answers Fetch(k) from
-outbox[k] and drops outbox entries once a Stable message covers them.
+skips repeated requests by (client, rid) and runs the scenario's job (f in
+scenarios/*/config.py) for each, in slot order. JobRunner, shared with
+internal_node.py, turns each `yield (callee, args)` of the job into Call(k) with
+k = next_seq[callee] (1, 2, 3, ...), keeps outbox[(callee, k)] = args, and
+resumes the job with the first Result(k). It answers Fetch(k) from the outbox
+and drops outbox entries once a Stable message covers them.
 
 The Paxos core below does no I/O. Each entry point returns a list of
 (destination_uid, message) pairs to send (Process.send_all in network.py):
@@ -25,7 +26,9 @@ slots when a client retries, which is why execution must skip repeats.
 
 from __future__ import annotations
 
+import inspect
 import time
+from collections import deque
 from typing import Any
 
 from network import Network, Process
@@ -319,167 +322,198 @@ class Paxos:
             self.inflight.pop(slot, None)
 
 
-class ExposedNode(Process):
-    """Exposed group replica (F): runs Multi-Paxos, deduplicates client requests,
-    calls downstream groups via gap-free Call(k), and answers Fetch(k) from outbox."""
+class JobRunner(Process):
+    """What every group replica does with its job, whatever orders its inputs.
+
+    A job is a generator (see scenarios/*/config.py): each `yield (callee, args)`
+    becomes Call(k) with k = next_seq[callee] (1, 2, 3, ...), stored in the outbox,
+    and the job resumes with the first Result(k) that comes back. One job runs
+    at a time, so replicas that start the same jobs in the same order give the
+    same k to the same call. A job without yield is a plain function.
+
+    Subclasses decide where work comes from and what happens when it is done:
+        _decided(value)        a value Paxos decided (if this node runs Paxos)
+        _next_job()            -> (ctx, input) to run next, or None
+        _job_done(ctx, value)  the job returned `value`
+    """
 
     def __init__(self, uid: str, net: Network, cfg: dict):
         super().__init__(uid, net)
-        self.cfg = cfg
         self.group: str = cfg["group"]
+        self.mode: str = cfg["mode"]
+        self.members: list[str] = cfg["members"]
         self.callees: dict[str, list[str]] = cfg["callees"]
         self.job = cfg["job"]
-        timing = cfg.get("timing", {})
+        self.timing: dict = cfg["timing"]
+        self.heartbeat: float = self.timing["heartbeat"]
+        self.call_retry: float = self.timing.get("call_retry", self.timing["fetch_timeout"])
+        self.px: Paxos | None = None
 
-        self.px = Paxos(
-            me=uid,
-            peers=cfg["members"],
-            heartbeat=timing.get("heartbeat", 0.05),
-            timeout=timing.get("election_timeout", 0.3),
-            clock=self.now,
-        )
+        # Replicated state: the same on every replica that ran the same jobs
+        self.state: dict[str, Any] = {}  # the job's state (bench compares it)
+        self.next_seq: dict[str, int] = {g: 0 for g in self.callees}  # last k used per callee
+        self.outbox: dict[tuple[str, int], Any] = {}  # (callee, k) -> args, until Stable
 
-        # Restore Paxos acceptor state from simulated stable storage on restart
-        if "promised" in self.disk:
-            self.px.promised = self.disk["promised"]
-        if "accepted" in self.disk:
-            self.px.accepted = dict(self.disk["accepted"])
+        # Local progress
+        self.current: dict | None = None  # the job waiting for a Result
+        self.done_k: dict[str, int] = {g: 0 for g in self.callees}  # results received up to k
+        self.told_k: dict[str, int] = {g: 0 for g in self.callees}  # last Executed sent
+        self.last_executed = 0.0
 
-        # Application state (compared across live replicas by bench.py)
-        self.state: dict[str, Any] = {}
+    # ---- hooks -------------------------------------------------------------- #
 
-        # Deduplication & outbox state
-        self.replied: dict[tuple[str, int], Any] = {}  # (client, rid) -> final result
-        self.next_seq: dict[str, int] = {g: 0 for g in self.callees}
-        self.outbox: dict[tuple[str, int], Any] = {}  # (callee_group, k) -> args
+    def _decided(self, value: Any) -> None:
+        raise NotImplementedError
 
-        # In-flight execution waiting for downstream Result(k) messages
-        self.queue: list[dict[str, Any]] = []  # decided client ops waiting to run
-        self.current: dict[str, Any] | None = None
-        self.pending_calls: dict[str, int] = {}  # callee_group -> expected k
-        self.got_results: dict[str, Any] = {}  # callee_group -> returned value
+    def _next_job(self) -> tuple[Any, Any] | None:
+        raise NotImplementedError
+
+    def _job_done(self, ctx: Any, value: Any) -> None:
+        raise NotImplementedError
+
+    # ---- Paxos -------------------------------------------------------------- #
 
     @property
     def is_leader(self) -> bool:
-        return self.px.is_leader
+        return bool(self.px and self.px.is_leader)
 
-    def _persist(self) -> None:
-        self.disk["promised"] = self.px.promised
-        self.disk["accepted"] = dict(self.px.accepted)
+    def _start_paxos(self) -> None:
+        self.px = Paxos(
+            self.uid,
+            self.members,
+            heartbeat=self.heartbeat,
+            timeout=self.timing["election_timeout"],
+            clock=self.now,
+        )
+        # Acceptor state lives on the simulated disk so a restart keeps its promises.
+        # `accepted` is the disk's own dict, so every write to it is already durable.
+        self.px.promised = tuple(self.disk.get("promised", ZERO))
+        self.px.accepted = self.disk.setdefault("accepted", {})
 
-    # ---- network.Process callbacks ----------------------------------------- #
+    def _paxos(self, out: list[tuple[str, Msg]]) -> None:
+        """Send what Paxos produced, save the promise, run newly decided values."""
+        self.disk["promised"] = self.px.promised  # before the messages leave
+        self.send_all(out)
+        for _slot, value in self.px.committed():
+            if value is not NOOP:
+                self._decided(value)
+        self._run()
+
+    # ---- network.Process callbacks ------------------------------------------ #
 
     def on_tick(self) -> None:
-        self.send_all(self.px.tick())
-        self._persist()
-        self._drain_committed()
+        if self.px is not None:
+            self._paxos(self.px.tick())
+        if self.current and self.now() - self.current["sent"] >= self.call_retry:
+            self._send_call()  # the Call or its Result was lost
+        if self.now() - self.last_executed >= self.heartbeat:
+            self._send_executed()
 
     def on_message(self, msg: Msg) -> None:
         if isinstance(msg, PAXOS_MESSAGES):
-            self.send_all(self.px.receive(msg))
-            self._persist()
-            self._drain_committed()
-
-        elif isinstance(msg, Request):
-            key = (msg.src, msg.rid)
-            if key in self.replied:
-                self.send(msg.src, Reply(self.uid, msg.rid, self.replied[key]))
-                return
-            self.send_all(self.px.propose({"client": msg.src, "rid": msg.rid, "op": msg.op}))
-            self._persist()
-            self._drain_committed()
-
+            if self.px is not None:
+                self._paxos(self.px.receive(msg))
         elif isinstance(msg, Result):
             self._on_result(msg)
-
         elif isinstance(msg, Fetch):
-            entry = self.outbox.get((msg.group, msg.k))
-            if entry is not None:
-                self.send(msg.src, Call(self.uid, self.group, msg.k, entry))
-
+            args = self.outbox.get((msg.group, msg.k))
+            if args is not None:
+                self.send(msg.src, Call(self.uid, self.group, msg.k, args))
         elif isinstance(msg, Stable):
-            for (g, k) in list(self.outbox):
-                if g == msg.group and k < msg.k:
-                    del self.outbox[(g, k)]
+            for key in [key for key in self.outbox if key[0] == msg.group and key[1] < msg.k]:
+                del self.outbox[key]
 
-    # ---- deterministic execution ------------------------------------------- #
+    # ---- running jobs -------------------------------------------------------- #
 
-    def _drain_committed(self) -> None:
-        for _slot, value in self.px.committed():
-            if value is NOOP:
-                continue
-            self.queue.append(value)
-        self._step()
+    def _run(self) -> None:
+        """Start jobs until one waits for a Result or there is no work."""
+        while self.current is None:
+            work = self._next_job()
+            if work is None:
+                return
+            ctx, arg = work
+            out = self.job(self.state, arg)
+            if inspect.isgenerator(out):
+                self._resume(ctx, out, None, first=True)
+            else:
+                self._job_done(ctx, out)
 
-    def _step(self) -> None:
-        """Execute one decided request at a time in strict log order."""
-        while self.current is None and self.queue:
-            req = self.queue.pop(0)
+    def _resume(self, ctx: Any, gen, value: Any, first: bool = False) -> None:
+        """Run the job until its next call (send it) or its end."""
+        try:
+            callee, args = next(gen) if first else gen.send(value)
+        except StopIteration as stop:
+            self.current = None
+            self._job_done(ctx, stop.value)
+            return
+        if callee not in self.callees:
+            raise ValueError(f"{self.group} calls {callee!r}, which is not in TOPOLOGY[{self.group!r}]")
+        self.next_seq[callee] += 1
+        k = self.next_seq[callee]
+        self.outbox[(callee, k)] = args
+        self.current = {"ctx": ctx, "gen": gen, "callee": callee, "k": k, "args": args}
+        self._send_call()
+
+    def _send_call(self) -> None:
+        cur = self.current
+        cur["sent"] = self.now()
+        for dst in self.callees[cur["callee"]]:
+            self.send(dst, Call(self.uid, self.group, cur["k"], cur["args"]))
+
+    def _on_result(self, msg: Result) -> None:
+        cur = self.current
+        if cur is None or msg.group != cur["callee"] or msg.k != cur["k"]:
+            return  # a duplicate, or the answer to a call already finished
+        self.done_k[msg.group] = msg.k
+        self._resume(cur["ctx"], cur["gen"], msg.value)
+        self._run()
+
+    def _send_executed(self) -> None:
+        """Tell each callee how far this replica got, so it can drop cached results.
+        At most once per heartbeat and only when it changed, not once per call."""
+        self.last_executed = self.now()
+        for callee, k in self.done_k.items():
+            if k > self.told_k[callee]:
+                self.told_k[callee] = k
+                for dst in self.callees[callee]:
+                    self.send(dst, Executed(self.uid, self.group, k + 1))
+
+
+class ExposedNode(JobRunner):
+    """Exposed group replica (F): orders client requests with Multi-Paxos, skips
+    repeats by (client, rid) and runs the job for each one in log order."""
+
+    def __init__(self, uid: str, net: Network, cfg: dict):
+        super().__init__(uid, net, cfg)
+        self._start_paxos()
+        self.replied: dict[tuple[str, int], Any] = {}  # (client, rid) -> result
+        self.queue: deque[dict] = deque()  # decided requests not run yet
+
+    def on_message(self, msg: Msg) -> None:
+        if isinstance(msg, Request):
+            key = (msg.src, msg.rid)
+            if key in self.replied:  # retry of a request that already ran
+                self.send(msg.src, Reply(self.uid, msg.rid, self.replied[key]))
+            else:
+                self._paxos(self.px.propose({"client": msg.src, "rid": msg.rid, "op": msg.op}))
+        else:
+            super().on_message(msg)
+
+    def _decided(self, value: dict) -> None:
+        self.queue.append(value)
+
+    def _next_job(self) -> tuple[dict, Any] | None:
+        while self.queue:
+            req = self.queue.popleft()
             key = (req["client"], req["rid"])
-
-            # Skip duplicates decided in multiple slots after client retries
-            if key in self.replied:
+            if key in self.replied:  # decided twice because the client retried
                 if self.is_leader:
                     self.send(req["client"], Reply(self.uid, req["rid"], self.replied[key]))
                 continue
+            return req, req["op"]
+        return None
 
-            # No downstream callees: run locally and finish immediately
-            if not self.callees:
-                result = self._run_f1(req["op"])
-                self._finish_request(req, result)
-                continue
-
-            # Run f1 to prepare downstream arguments, store in outbox, and send Call(k)
-            args = self._run_f1(req["op"])
-            self.current = req
-            self.pending_calls = {}
-            self.got_results = {}
-
-            for callee, nodes in self.callees.items():
-                self.next_seq[callee] += 1
-                k = self.next_seq[callee]
-                self.outbox[(callee, k)] = args
-                self.pending_calls[callee] = k
-                for dst in nodes:
-                    self.send(dst, Call(self.uid, self.group, k, args))
-
-    def _on_result(self, msg: Result) -> None:
-        if self.current is None:
-            return
-        expected_k = self.pending_calls.get(msg.group)
-        if expected_k != msg.k or msg.group in self.got_results:
-            return
-
-        self.got_results[msg.group] = msg.value
-
-        # Let downstream know we have executed past k (for result-cache GC)
-        for dst in self.callees.get(msg.group, []):
-            self.send(dst, Executed(self.uid, self.group, msg.k + 1))
-
-        # Once all callees have answered, run f2 and move to the next slot
-        if len(self.got_results) == len(self.pending_calls):
-            req = self.current
-            self.current = None
-            final = self._run_f2(self.got_results)
-            self._finish_request(req, final)
-            self._step()
-
-    def _finish_request(self, req: dict[str, Any], result: Any) -> None:
-        key = (req["client"], req["rid"])
-        self.replied[key] = result
+    def _job_done(self, req: dict, result: Any) -> None:
+        self.replied[(req["client"], req["rid"])] = result
         if self.is_leader:
             self.send(req["client"], Reply(self.uid, req["rid"], result))
-
-    # ---- job adapters (adjust to match scenarios/*/config.py) -------------- #
-
-    def _run_f1(self, op: Any) -> Any:
-        if isinstance(self.job, dict) and "f1" in self.job:
-            return self.job["f1"](self.state, op)
-        return self.job(self.state, op)
-
-    def _run_f2(self, results: dict[str, Any]) -> Any:
-        if isinstance(self.job, dict) and "f2" in self.job:
-            return self.job["f2"](self.state, results)
-        # Fallback if job is a single function: record results deterministically
-        self.state["last"] = results
-        return results
