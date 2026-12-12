@@ -45,8 +45,6 @@ GROUPS = {
 
 TOPOLOGY = {"F": ["G"], "G": ["H"], "H": ["J"]}  # caller -> groups it may call
 
-MODE = "optimized"  # or "baseline"; bench.py --mode overrides it
-
 # ---- run settings (bench passes each section to the part that uses it) ------- #
 
 WORKLOAD = {  # bench: the clients

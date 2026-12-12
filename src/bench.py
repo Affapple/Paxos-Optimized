@@ -1,14 +1,18 @@
 """
-Tests and benchmarks: loads a scenario, starts its processes, runs the clients.
+Tests and benchmarks: runs every scenario in baseline and in optimized mode and
+prints the two side by side, with the change optimized brings.
 
-    python bench.py diamond                  # scenarios/diamond/config.py, its MODE
-    python bench.py chain --mode both        # baseline vs. optimized side by side
-    python bench.py path/to/config.py --seed 3
+    python bench.py                          # every scenario under scenarios/
+    python bench.py chain                    # only scenarios/chain/config.py
+    python bench.py chain diamond --seed 3
+    python bench.py path/to/config.py
+    python bench.py chain --mode optimized   # one mode only (debugging)
 
 Each part gets only its section of the scenario file:
     NETWORK          -> network.Network
     GROUPS, TOPOLOGY,
-    TIMING, MODE     -> one config dict per node (see node_config)
+    TIMING           -> one config dict per node (see node_config), plus the mode
+                        bench is running
     WORKLOAD         -> the clients
     EVENTS           -> scheduled kill / restart / fault changes
 
@@ -31,9 +35,11 @@ from pathlib import Path
 from types import ModuleType
 
 from network import Network, Process
-from protocol import Reply, Request
+from protocol import PAXOS_MESSAGES, Reply, Request
 
 SCENARIOS = Path(__file__).with_name("scenarios")
+MODES = ["baseline", "optimized"]
+PAXOS_TYPES = {cls.__name__ for cls in PAXOS_MESSAGES}
 
 
 # --------------------------------------------------------------------------- #
@@ -48,6 +54,10 @@ def load_scenario(name: str) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def all_scenarios() -> list[str]:
+    return sorted(p.parent.name for p in SCENARIOS.glob("*/config.py"))
 
 
 def node_config(sc: ModuleType, group: str, uid: str, mode: str) -> dict:
@@ -174,6 +184,8 @@ def apply_event(net: Network, event: dict) -> None:
 
 def report(net: Network, groups: dict, clients: list[Client], mode: str, finished: bool, elapsed: float) -> dict:
     latencies = sorted(x for c in clients for x in c.latencies)
+    done = max(1, len(latencies))
+    paxos = sum(n for t, n in net.stats.by_type.items() if t in PAXOS_TYPES)
     consistent = {}
     for group, uids in groups.items():
         states = [net.nodes[u].state for u in uids if u in net.alive]
@@ -186,41 +198,87 @@ def report(net: Network, groups: dict, clients: list[Client], mode: str, finishe
         "p99_ms": 1000 * latencies[int(0.99 * (len(latencies) - 1))] if latencies else None,
         "throughput": len(latencies) / elapsed if elapsed > 0 else 0.0,  # requests per simulated second
         "messages": net.stats.sent,
-        "per_request": net.stats.sent / max(1, len(latencies)),
+        "per_request": net.stats.sent / done,
+        "paxos_per_request": paxos / done,  # Prepare, Accept, Accepted, Heartbeat, ...
+        "bytes_per_request": net.stats.bytes / done,
         "by_type": dict(net.stats.by_type),
         "consistent": consistent,
     }
 
 
+# (label, metric, format); a metric of None prints "-"
+ROWS = [
+    ("finished", lambda r: r["finished"], str),
+    ("requests", lambda r: r["requests"], str),
+    ("mean latency (ms)", lambda r: r["mean_ms"], "{:.2f}".format),
+    ("p99 latency (ms)", lambda r: r["p99_ms"], "{:.2f}".format),
+    ("throughput (req/s)", lambda r: r["throughput"], "{:.1f}".format),
+    ("messages", lambda r: r["messages"], str),
+    ("messages / request", lambda r: r["per_request"], "{:.1f}".format),
+    ("paxos msgs / request", lambda r: r["paxos_per_request"], "{:.1f}".format),
+    ("bytes / request", lambda r: r["bytes_per_request"], "{:.0f}".format),
+]
+
+
+def change(base, opt) -> str:
+    """Optimized relative to baseline, in percent."""
+    if isinstance(base, bool) or not isinstance(base, (int, float)) or not isinstance(opt, (int, float)):
+        return ""
+    if base == 0:
+        return "" if opt == 0 else "new"
+    return f"{100 * (opt - base) / base:+.1f}%"
+
+
+def agree(r: dict) -> str:
+    bad = [g for g, ok in r["consistent"].items() if not ok]
+    return "yes" if not bad else "NO: " + ",".join(bad)
+
+
 def print_reports(name: str, reports: list[dict]) -> None:
-    rows = [
-        ("finished", lambda r: str(r["finished"])),
-        ("requests", lambda r: str(r["requests"])),
-        ("mean latency (ms)", lambda r: f"{r['mean_ms']:.2f}" if r["mean_ms"] is not None else "-"),
-        ("p99 latency (ms)", lambda r: f"{r['p99_ms']:.2f}" if r["p99_ms"] is not None else "-"),
-        ("throughput (req/s)", lambda r: f"{r['throughput']:.1f}"),
-        ("messages", lambda r: str(r["messages"])),
-        ("messages / request", lambda r: f"{r['per_request']:.1f}"),
-        ("replicas agree", lambda r: "yes" if all(r["consistent"].values()) else
-            "NO: " + ",".join(g for g, ok in r["consistent"].items() if not ok)),
-    ]
-    print(f"scenario: {name}")
-    print(f"{'':22}" + "".join(f"{r['mode']:>14}" for r in reports))
-    for label, cell in rows:
-        print(f"{label:22}" + "".join(f"{cell(r):>14}" for r in reports))
+    compare = [r["mode"] for r in reports] == MODES
+    w = 14
+    print(f"== {name}")
+    print(f"{'':22}" + "".join(f"{r['mode']:>{w}}" for r in reports) + (f"{'change':>{w}}" if compare else ""))
+    for label, metric, fmt in ROWS:
+        values = [metric(r) for r in reports]
+        cells = ["-" if v is None else fmt(v) for v in values]
+        line = f"{label:22}" + "".join(f"{c:>{w}}" for c in cells)
+        if compare:
+            line += f"{change(*values):>{w}}"
+        print(line)
+    print(f"{'replicas agree':22}" + "".join(f"{agree(r):>{w}}" for r in reports))
+    print()
+
+
+def print_summary(results: dict[str, list[dict]]) -> None:
+    """One line per scenario: what optimized changes against baseline."""
+    w = 14
+    cols = [("mean latency", "mean_ms"), ("p99 latency", "p99_ms"), ("throughput", "throughput"),
+            ("msgs / req", "per_request"), ("paxos / req", "paxos_per_request")]
+    print("== summary: optimized vs. baseline")
+    print(f"{'scenario':22}" + "".join(f"{c:>{w}}" for c, _ in cols) + f"{'all agree':>{w}}")
+    for name, (base, opt) in results.items():
+        ok = all(all(r["consistent"].values()) and r["finished"] for r in (base, opt))
+        print(f"{name:22}" + "".join(f"{change(base[k], opt[k]) or '-':>{w}}" for _, k in cols)
+              + f"{'yes' if ok else 'NO':>{w}}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("scenario", help="name under scenarios/ or path to a config.py")
-    parser.add_argument("--mode", choices=["optimized", "baseline", "both"], help="default: the scenario's MODE")
+    parser.add_argument("scenario", nargs="*", help="names under scenarios/ or paths to config.py files (default: all)")
+    parser.add_argument("--mode", choices=[*MODES, "both"], default="both", help="default: both")
     parser.add_argument("--seed", type=int, help="override NETWORK['seed']")
     args = parser.parse_args()
 
-    sc = load_scenario(args.scenario)
-    mode = args.mode or sc.MODE
-    modes = ["baseline", "optimized"] if mode == "both" else [mode]
-    print_reports(args.scenario, [run(sc, m, args.seed) for m in modes])
+    names = args.scenario or all_scenarios()
+    modes = MODES if args.mode == "both" else [args.mode]
+    results = {}
+    for name in names:
+        sc = load_scenario(name)
+        results[name] = [run(sc, m, args.seed) for m in modes]
+        print_reports(name, results[name])
+    if len(modes) == 2 and len(results) > 1:
+        print_summary(results)
 
 
 if __name__ == "__main__":
