@@ -2,9 +2,9 @@
 Diamond: client -> F -> (G and H) -> J.
 
 F calls G and then H for every request, and both of them call J. J has two
-callers, so in optimized mode it must merge their calls with a deterministic
-rule (for example one from G, then one from H) so every J replica executes
-them in the same order.
+callers, so in optimized mode every J replica must interleave their calls the
+same way: each Call carries a vector clock of the calls into J made before it,
+and J runs the calls in the order they were made.
 """
 
 # ---- jobs: what each group does with one request ---------------------------- #
@@ -34,7 +34,7 @@ def h(state, x):
 def j(state, args):
     source, x = args
     state["total"] = state.get("total", 0) + x
-    state["order"] = state.get("order", "") + source  # shows the merge order
+    state["order"] = state.get("order", "") + source  # shows the order J ran the calls in
     return state["total"]
 
 

@@ -121,12 +121,23 @@ compute in the same way.
 - **One replicated upstream group:** the condition holds.
 - **Chains (G1 → G2 → G3):** the condition holds all the way down. G2 numbers
   its calls to G3 in the same deterministic way, so only the first group runs
-  consensus. Trees and DAGs with a single root also work, if each group merges
-  its inputs with a deterministic rule.
-- **Several upstream groups:** possible with a deterministic merge, for example
-  taking one call from each upstream in turn. G2 then moves at the speed of the
-  slowest upstream, and an idle upstream must send "skip" markers (as in
-  Mencius).
+  consensus.
+- **DAGs with a single root (the diamond: F → G, H → J):** J has two callers,
+  so their calls must be interleaved the same way on every J replica. Every
+  call blocks, so all calls below one root happen one after another, and a
+  vector clock orders them: J records each call it runs (`"G>J": k`), the
+  clock goes back to G with the `Result` and on to H with F's next `Call`, so
+  each `Call` into J lists the calls into J that happened before it, and J
+  runs a call only after all of them. A missing call is fetched as usual. J
+  runs the calls in the order they were made, whatever order the jobs call G
+  and H in, and however many times. Only groups with several callers add
+  clock entries.
+- **Several upstream groups with different roots (`id_gen_balanced`):** their
+  calls happen at the same time, so no clock orders them, and the replicas
+  of the group run them in the order they arrive and disagree. The group needs
+  its own consensus, or a deterministic merge such as one call from each
+  upstream in turn, where an idle upstream must send "skip" markers (as in
+  Mencius) and the group moves at the speed of the slowest upstream.
 - **Clients calling G2 directly:** these requests have no agreed position, so
   G2 needs consensus for them. G1's calls can keep the fast path if G2's own
   Paxos log is treated as one more upstream in the merge.

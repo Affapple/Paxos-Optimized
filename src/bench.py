@@ -150,9 +150,16 @@ def run(sc: ModuleType, mode: str, seed: int | None = None, classes: dict | None
     clients: list[Client] = []
 
     def start_clients():
-        for i in range(work["clients"]):
-            make = lambda uid, net: Client(uid, net, groups[entry], work["requests"], sc.TIMING["client_timeout"])
-            clients.append(net.spawn(f"C{i + 1}", make))
+        # "clients": n sends n clients to the first exposed group;
+        # "clients": {"A": 1, "B": 1} gives each exposed group its own clients.
+        spec = work["clients"]
+        per_group = spec if isinstance(spec, dict) else {entry: spec}
+        n = 0
+        for group, count in per_group.items():
+            for _ in range(count):
+                n += 1
+                make = lambda uid, net, g=group: Client(uid, net, groups[g], work["requests"], sc.TIMING["client_timeout"])
+                clients.append(net.spawn(f"C{n}", make))
 
     net.at(work["start"], start_clients)
     for event in sc.EVENTS:

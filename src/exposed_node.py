@@ -331,6 +331,15 @@ class JobRunner(Process):
     at a time, so replicas that start the same jobs in the same order give the
     same k to the same call. A job without yield is a plain function.
 
+    Vector clock: `vclock` counts the calls run by groups with several callers
+    ("G>J": 3 -> J has run G's calls up to k = 3). Only such a group adds
+    entries, for its own callers, when it runs a call (internal_node.py). Every
+    Call carries the caller's vclock and every Result the callee's, and both
+    are merged (max) in execution order: a Call's clock when its job starts, a
+    Result's clock when the job resumes. So vclock is part of the replicated
+    state, the same on every replica, and a Call's clock lists every call into
+    a group with several callers that happened before it.
+
     Subclasses decide where work comes from and what happens when it is done:
         _decided(value)        a value Paxos decided (if this node runs Paxos)
         _next_job()            -> (ctx, input) to run next, or None
@@ -352,7 +361,8 @@ class JobRunner(Process):
         # Replicated state: the same on every replica that ran the same jobs
         self.state: dict[str, Any] = {}  # the job's state (bench compares it)
         self.next_seq: dict[str, int] = {g: 0 for g in self.callees}  # last k used per callee
-        self.outbox: dict[tuple[str, int], Any] = {}  # (callee, k) -> args, until Stable
+        self.outbox: dict[tuple[str, int], tuple[Any, dict]] = {}  # (callee, k) -> (args, clock), until Stable
+        self.vclock: dict[str, int] = {}  # "caller>callee" -> calls run, as far as this replica knows
 
         # Local progress
         self.current: dict | None = None  # the job waiting for a Result
@@ -416,9 +426,10 @@ class JobRunner(Process):
         elif isinstance(msg, Result):
             self._on_result(msg)
         elif isinstance(msg, Fetch):
-            args = self.outbox.get((msg.group, msg.k))
-            if args is not None:
-                self.send(msg.src, Call(self.uid, self.group, msg.k, args))
+            sent = self.outbox.get((msg.group, msg.k))
+            if sent is not None:
+                args, clock = sent
+                self.send(msg.src, Call(self.uid, self.group, msg.k, args, clock))
         elif isinstance(msg, Stable):
             for key in [key for key in self.outbox if key[0] == msg.group and key[1] < msg.k]:
                 del self.outbox[key]
@@ -450,21 +461,28 @@ class JobRunner(Process):
             raise ValueError(f"{self.group} calls {callee!r}, which is not in TOPOLOGY[{self.group!r}]")
         self.next_seq[callee] += 1
         k = self.next_seq[callee]
-        self.outbox[(callee, k)] = args
-        self.current = {"ctx": ctx, "gen": gen, "callee": callee, "k": k, "args": args}
+        clock = dict(self.vclock)
+        self.outbox[(callee, k)] = (args, clock)
+        self.current = {"ctx": ctx, "gen": gen, "callee": callee, "k": k, "args": args, "clock": clock}
         self._send_call()
 
     def _send_call(self) -> None:
         cur = self.current
         cur["sent"] = self.now()
         for dst in self.callees[cur["callee"]]:
-            self.send(dst, Call(self.uid, self.group, cur["k"], cur["args"]))
+            self.send(dst, Call(self.uid, self.group, cur["k"], cur["args"], cur["clock"]))
+
+    def _merge(self, clock: dict[str, int]) -> None:
+        for edge, n in clock.items():
+            if n > self.vclock.get(edge, 0):
+                self.vclock[edge] = n
 
     def _on_result(self, msg: Result) -> None:
         cur = self.current
         if cur is None or msg.group != cur["callee"] or msg.k != cur["k"]:
             return  # a duplicate, or the answer to a call already finished
         self.done_k[msg.group] = msg.k
+        self._merge(msg.clock)
         self._resume(cur["ctx"], cur["gen"], msg.value)
         self._run()
 

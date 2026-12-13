@@ -8,12 +8,22 @@ baseline
     consensus round the project removes.
 
 optimized
-    No Paxos. The caller's log already fixed the order, so the node executes
-    Call(k) messages strictly in order of k. Calls that arrive early are
-    buffered; if call k is still missing after fetch_timeout, the node sends
-    Fetch(k) to a replica of the calling group. With several callers (J in the
-    diamond) it takes one call from each caller in turn, so every replica
-    merges them in the same order.
+    No Paxos. The callers' logs already fixed the order, so the node executes
+    each caller's Call(k) messages strictly in order of k. With several callers
+    (J in the diamond) the node records each call it runs in the vector clock
+    ("G>J": k), the clock travels back with Results and forward with Calls, so
+    every Call carries the calls into this group that happened before it, and
+    the node runs a call only once it has run all of them. Every replica
+    therefore runs the calls in the order they were made, whatever order they
+    arrive in. Calls that arrive early are buffered; if a call that is needed
+    (the next k of a caller, or one a clock lists) is still missing after
+    fetch_timeout, the node sends Fetch(k) to a replica of that caller.
+
+    This needs one entry group above the node: then every call is made after
+    the previous one returned, so the clocks order all calls. Callers below
+    different entry groups (A and B in id_gen_balanced) make calls at the same
+    time, which no clock can order: each replica runs them in the order they
+    arrive, and the replicas disagree. That is the limit of the optimization.
 
 In both modes a call runs once per replica: next_k[caller] is the next k to
 run, and anything below it is a repeat. Results are cached in results[k] to
@@ -43,16 +53,15 @@ class InternalNode(JobRunner):
         # Replicated: which call of each caller runs next, and cached results
         self.caller_order: list[str] = sorted(self.callers)
         self.next_k: dict[str, int] = {g: 1 for g in self.caller_order}
-        self.results: dict[tuple[str, int], Any] = {}  # (caller, k) -> result
-        self.buffer: dict[tuple[str, int], Any] = {}  # (caller, k) -> args, not run yet
+        self.results: dict[tuple[str, int], tuple[Any, dict]] = {}  # (caller, k) -> (result, clock)
+        self.buffer: dict[tuple[str, int], tuple[Any, dict]] = {}  # (caller, k) -> (args, clock), not run yet
 
         # baseline: calls in the order Paxos decided them
         self.log: deque[tuple[str, int]] = deque()
         self.proposed: dict[tuple[str, int], float] = {}  # (caller, k) -> when I proposed it
 
-        # optimized: round-robin merge of several callers, and gap filling
-        self.turn_idx: int = 0
-        self.gap_since: dict[str, float] = {}  # caller -> when the gap was noticed
+        # optimized: gap filling
+        self.gap_since: dict[str, float] = {}  # caller -> when a needed call was first missing
         self.fetch_rr: dict[str, int] = {g: 0 for g in self.caller_order}
 
         # cache cleanup: how far each caller replica says it got
@@ -80,7 +89,8 @@ class InternalNode(JobRunner):
     def _on_call(self, msg: Call) -> None:
         key = (msg.group, msg.k)
         if key in self.results:  # already ran: answer from the cache
-            self.send(msg.src, Result(self.uid, self.group, msg.k, self.results[key]))
+            value, clock = self.results[key]
+            self.send(msg.src, Result(self.uid, self.group, msg.k, value, clock))
             return
         if msg.k < self.next_k[msg.group]:
             return  # ran, and every caller replica already has the result
@@ -90,35 +100,44 @@ class InternalNode(JobRunner):
             # only if it is still not decided after call_retry (lost proposal).
             if self.now() - self.proposed.get(key, float("-inf")) >= self.call_retry:
                 self.proposed[key] = self.now()
-                self._paxos(self.px.propose({"caller": msg.group, "k": msg.k, "args": msg.args}))
+                value = {"caller": msg.group, "k": msg.k, "args": msg.args}
+                if msg.clock:
+                    value["clock"] = msg.clock
+                self._paxos(self.px.propose(value))
             return
 
-        if key not in self.buffer:
-            self.buffer[key] = msg.args
-            if msg.k > self.next_k[msg.group] and msg.group not in self.gap_since:
-                self.gap_since[msg.group] = self.now()
+        self.buffer.setdefault(key, (msg.args, msg.clock))
         self._run()
 
     def _decided(self, value: dict) -> None:  # baseline only
         key = (value["caller"], value["k"])
         if value["k"] >= self.next_k[value["caller"]]:
-            self.buffer.setdefault(key, value["args"])
+            self.buffer.setdefault(key, (value["args"], value.get("clock", {})))
             self.log.append(key)
 
+    def _missing(self, caller: str, clock: dict[str, int]) -> list[str]:
+        """Callers with a call that must run before `caller`'s call with this
+        clock, and that has not run yet. The caller's own earlier calls are
+        covered by k, so only the other callers are checked."""
+        return [
+            other
+            for other in self.caller_order
+            if other != caller and clock.get(f"{other}>{self.group}", 0) >= self.next_k[other]
+        ]
+
     def _check_gaps(self) -> None:
-        """Pull a missing Call(k) from an upstream replica's outbox on timeout."""
+        """Pull a needed Call(k) from an upstream replica's outbox on timeout.
+        A caller's next call is needed if a later call of the same caller is
+        buffered, or if a buffered call's clock says it happened before."""
+        needed = set()
+        for (caller, k), (_args, clock) in self.buffer.items():
+            if k > self.next_k[caller]:
+                needed.add(caller)
+            needed.update(self._missing(caller, clock))
         now = self.now()
         for caller in self.caller_order:
             expected = self.next_k[caller]
-            has_higher = any(g == caller and k > expected for (g, k) in self.buffer)
-            # With several callers, also fetch when it is this caller's turn
-            # and another caller already has work buffered.
-            waiting_on_turn = (
-                len(self.caller_order) > 1
-                and self.caller_order[self.turn_idx] == caller
-                and bool(self.buffer)
-            )
-            if not (has_higher or waiting_on_turn):
+            if caller not in needed or (caller, expected) in self.buffer:
                 self.gap_since.pop(caller, None)
                 continue
             since = self.gap_since.setdefault(caller, now)
@@ -139,7 +158,11 @@ class InternalNode(JobRunner):
         self.next_k[caller] = k + 1
         self.proposed.pop(key, None)
         self.gap_since.pop(caller, None)
-        return key, self.buffer.pop(key)
+        args, clock = self.buffer.pop(key)
+        self._merge(clock)  # in execution order, so every replica's clock is the same
+        if self.mode == "optimized" and len(self.callers) > 1:
+            self.vclock[f"{caller}>{self.group}"] = k  # tell later calls this one came first
+        return key, args
 
     def _next_baseline(self) -> tuple[str, int] | None:
         """The first call in log order that is next for its caller. Repeats (a
@@ -155,19 +178,24 @@ class InternalNode(JobRunner):
         return None
 
     def _next_optimized(self) -> tuple[str, int] | None:
-        """Calls in order of k; with several callers, one from each in turn."""
-        caller = self.caller_order[self.turn_idx]
-        if (caller, self.next_k[caller]) not in self.buffer:
-            return None
-        self.turn_idx = (self.turn_idx + 1) % len(self.caller_order)
-        return caller, self.next_k[caller]
+        """The next call of a caller whose clock lists no call still to run.
+        With one entry group above, calls are made one after another, so at
+        most one buffered call is ready at a time: the earliest one made. With
+        several, calls made at the same time are all ready, and the first
+        caller in name order wins on this replica: arrival decides."""
+        for caller in self.caller_order:
+            key = (caller, self.next_k[caller])
+            if key in self.buffer and not self._missing(caller, self.buffer[key][1]):
+                return key
+        return None
 
     def _job_done(self, key: tuple[str, int], value: Any) -> None:
         caller, k = key
-        self.results[key] = value
+        clock = dict(self.vclock)
+        self.results[key] = (value, clock)
         # To every replica of the caller, so each of them can go on
         for dst in self.callers[caller]:
-            self.send(dst, Result(self.uid, self.group, k, value))
+            self.send(dst, Result(self.uid, self.group, k, value, clock))
 
     # ---- cache cleanup ------------------------------------------------------- #
 

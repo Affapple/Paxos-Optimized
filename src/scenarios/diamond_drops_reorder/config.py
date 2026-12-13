@@ -2,8 +2,9 @@
 Diamond under packet drops, duplicates, and reordering:
 client -> F -> (G and H) -> J.
 
-Verifies that J1 and J2 still merge G and H in the exact same deterministic
-order even when calls are dropped, duplicated, or arrive out of order.
+Verifies that J1 and J2 still run G's and H's calls in the same order (the
+order the vector clocks give) even when calls are dropped, duplicated, or
+arrive out of order.
 """
 
 

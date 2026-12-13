@@ -101,11 +101,17 @@ class Decided(Msg):
 
 
 # Chained calls between groups (G_up -> G_down)
+#
+# `clock` is a vector clock over the calls into groups that have several
+# callers: {"G>J": 2, "H>J": 1} means 2 calls G -> J and 1 call H -> J happened
+# before. A group with several callers runs a call only after every call its
+# clock lists. Keys are "caller>callee" strings because JSON keys are strings.
 @dataclass
 class Call(Msg):
     group: str  # calling (upstream) group
     k: int  # gap-free sequence number for this (upstream, downstream) pair
     args: Any
+    clock: dict = field(default_factory=dict)  # calls that happened before this one
 
 
 @dataclass
@@ -113,10 +119,11 @@ class Result(Msg):
     group: str  # group that executed the call (downstream)
     k: int
     value: Any
+    clock: dict = field(default_factory=dict)  # the callee's clock when the call finished
 
 
 @dataclass
-class Fetch(Msg):  # downstream asks an upstream replica for outbox[k]; answered with a Call
+class Fetch(Msg):  # downstream asks an upstream replica for outbox[k]; answered with a Call (and its clock)
     group: str  # group that asks (downstream)
     k: int
 
@@ -138,7 +145,8 @@ PAXOS_MESSAGES = (Propose, Prepare, Promise, Accept, Accepted, Nack, Heartbeat, 
 
 
 def encode(msg: Msg) -> bytes:
-    return json.dumps({"type": type(msg).__name__, **msg.__dict__}, separators=(",", ":")).encode()
+    fields = {k: v for k, v in msg.__dict__.items() if not (k == "clock" and not v)}  # empty clock: the default
+    return json.dumps({"type": type(msg).__name__, **fields}, separators=(",", ":")).encode()
 
 
 def decode(data: bytes | str) -> Msg:
