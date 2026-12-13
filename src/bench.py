@@ -19,6 +19,8 @@ Each part gets only its section of the scenario file:
 Node classes must follow this contract:
     ExposedNode(uid, net, cfg) / InternalNode(uid, net, cfg)   network.Process subclasses
     .state         the group's application state (compared across replicas)
+    .history       optional; the inputs in the order the replica ran them
+                   (replicas of a group must agree, one may only be behind)
     .is_leader     optional; used by events that target "<group>.leader"
     answer Request(src, rid, op) with Reply(src=self.uid, rid, result) to the client
 
@@ -197,6 +199,10 @@ def report(net: Network, groups: dict, clients: list[Client], mode: str, finishe
     for group, uids in groups.items():
         states = [net.nodes[u].state for u in uids if u in net.alive]
         consistent[group] = all(s == states[0] for s in states)
+    logs = {}
+    for group, uids in groups.items():
+        hists = sorted((getattr(net.nodes[u], "history", []) for u in uids if u in net.alive), key=len)
+        logs[group] = all(h == hists[-1][: len(h)] for h in hists)  # each a prefix of the longest
     return {
         "mode": mode,
         "finished": finished,
@@ -210,6 +216,7 @@ def report(net: Network, groups: dict, clients: list[Client], mode: str, finishe
         "bytes_per_request": net.stats.bytes / done,
         "by_type": dict(net.stats.by_type),
         "consistent": consistent,
+        "logs": logs,
     }
 
 
@@ -236,8 +243,8 @@ def change(base, opt) -> str:
     return f"{100 * (opt - base) / base:+.1f}%"
 
 
-def agree(r: dict) -> str:
-    bad = [g for g, ok in r["consistent"].items() if not ok]
+def agree(r: dict, key: str = "consistent") -> str:
+    bad = [g for g, ok in r[key].items() if not ok]
     return "yes" if not bad else "NO: " + ",".join(bad)
 
 
@@ -254,6 +261,7 @@ def print_reports(name: str, reports: list[dict]) -> None:
             line += f"{change(*values):>{w}}"
         print(line)
     print(f"{'replicas agree':22}" + "".join(f"{agree(r):>{w}}" for r in reports))
+    print(f"{'logs agree':22}" + "".join(f"{agree(r, 'logs'):>{w}}" for r in reports))
     print()
 
 
@@ -265,7 +273,7 @@ def print_summary(results: dict[str, list[dict]]) -> None:
     print("== summary: optimized vs. baseline")
     print(f"{'scenario':22}" + "".join(f"{c:>{w}}" for c, _ in cols) + f"{'all agree':>{w}}")
     for name, (base, opt) in results.items():
-        ok = all(all(r["consistent"].values()) and r["finished"] for r in (base, opt))
+        ok = all(all(r["consistent"].values()) and all(r["logs"].values()) and r["finished"] for r in (base, opt))
         print(f"{name:22}" + "".join(f"{change(base[k], opt[k]) or '-':>{w}}" for _, k in cols)
               + f"{'yes' if ok else 'NO':>{w}}")
 

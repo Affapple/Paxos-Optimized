@@ -363,6 +363,7 @@ class JobRunner(Process):
         self.next_seq: dict[str, int] = {g: 0 for g in self.callees}  # last k used per callee
         self.outbox: dict[tuple[str, int], tuple[Any, dict]] = {}  # (callee, k) -> (args, clock), until Stable
         self.vclock: dict[str, int] = {}  # "caller>callee" -> calls run, as far as this replica knows
+        self.history: list = []  # every job's (ctx, input), in the order this replica ran them
 
         # Local progress
         self.current: dict | None = None  # the job waiting for a Result
@@ -443,6 +444,7 @@ class JobRunner(Process):
             if work is None:
                 return
             ctx, arg = work
+            self.history.append((ctx, arg))
             out = self.job(self.state, arg)
             if inspect.isgenerator(out):
                 self._resume(ctx, out, None, first=True)
