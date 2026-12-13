@@ -200,6 +200,10 @@ class InternalNode(JobRunner):
     # ---- cache cleanup ------------------------------------------------------- #
 
     def _on_executed(self, msg: Executed) -> None:
+        # A restarted caller replays from the beginning. Its old Executed
+        # messages do not prove that it can recover without these results.
+        if self.timing.get("retain_results", False):
+            return
         seen = self.executed_by.get(msg.group)
         if seen is None or msg.src not in seen:
             return
