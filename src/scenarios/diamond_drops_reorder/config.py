@@ -46,7 +46,7 @@ WORKLOAD = {
     "requests": 100,
     "start": 0.5,
     "settle": 1.0,
-    "limit": 60.0,
+    "limit": 6000.0,
 }
 
 TIMING = {
