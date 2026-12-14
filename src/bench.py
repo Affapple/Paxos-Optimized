@@ -1,3 +1,4 @@
+#!/bin/python3
 """
 Tests and benchmarks: runs every scenario in baseline and in optimized mode and
 prints the two side by side, with the change optimized brings.
@@ -93,7 +94,9 @@ def node_classes() -> dict:
 class Client(Process):
     """Closed loop: one request in flight. On timeout, retries at the next entry node."""
 
-    def __init__(self, uid: str, net: Network, targets: list[str], requests: int, timeout: float):
+    def __init__(
+        self, uid: str, net: Network, targets: list[str], requests: int, timeout: float
+    ):
         super().__init__(uid, net)
         self.targets, self.requests, self.timeout = targets, requests, timeout
         self.target = 0
@@ -135,7 +138,9 @@ class Client(Process):
 # --------------------------------------------------------------------------- #
 
 
-def run(sc: ModuleType, mode: str, seed: int | None = None, classes: dict | None = None) -> dict:
+def run(
+    sc: ModuleType, mode: str, seed: int | None = None, classes: dict | None = None
+) -> dict:
     classes = classes or node_classes()
     groups = {g: sorted(spec["nodes"]) for g, spec in sc.GROUPS.items()}
     network_cfg = dict(sc.NETWORK, **({} if seed is None else {"seed": seed}))
@@ -160,14 +165,19 @@ def run(sc: ModuleType, mode: str, seed: int | None = None, classes: dict | None
         for group, count in per_group.items():
             for _ in range(count):
                 n += 1
-                make = lambda uid, net, g=group: Client(uid, net, groups[g], work["requests"], sc.TIMING["client_timeout"])
+                make = lambda uid, net, g=group: Client(
+                    uid, net, groups[g], work["requests"], sc.TIMING["client_timeout"]
+                )
                 clients.append(net.spawn(f"C{n}", make))
 
     net.at(work["start"], start_clients)
     for event in sc.EVENTS:
         net.at(event["at"], apply_event, net, event)
 
-    finished = net.run(until=lambda: bool(clients) and all(c.done for c in clients), limit=work["limit"])
+    finished = net.run(
+        until=lambda: bool(clients) and all(c.done for c in clients),
+        limit=work["limit"],
+    )
     elapsed = net.now - work["start"]
     net.run(work["settle"])
     return report(net, groups, clients, mode, finished, elapsed)
@@ -177,7 +187,11 @@ def apply_event(net: Network, event: dict) -> None:
     def resolve(target: str) -> str:
         if target.endswith(".leader"):
             group = target.split(".")[0]
-            leaders = [u for u in net.groups[group] if u in net.alive and getattr(net.nodes[u], "is_leader", False)]
+            leaders = [
+                u
+                for u in net.groups[group]
+                if u in net.alive and getattr(net.nodes[u], "is_leader", False)
+            ]
             return leaders[0] if leaders else net.groups[group][0]
         return target
 
@@ -191,7 +205,14 @@ def apply_event(net: Network, event: dict) -> None:
         net.clear()
 
 
-def report(net: Network, groups: dict, clients: list[Client], mode: str, finished: bool, elapsed: float) -> dict:
+def report(
+    net: Network,
+    groups: dict,
+    clients: list[Client],
+    mode: str,
+    finished: bool,
+    elapsed: float,
+) -> dict:
     latencies = sorted(x for c in clients for x in c.latencies)
     done = max(1, len(latencies))
     paxos = sum(n for t, n in net.stats.by_type.items() if t in PAXOS_TYPES)
@@ -201,15 +222,24 @@ def report(net: Network, groups: dict, clients: list[Client], mode: str, finishe
         consistent[group] = all(s == states[0] for s in states)
     logs = {}
     for group, uids in groups.items():
-        hists = sorted((getattr(net.nodes[u], "history", []) for u in uids if u in net.alive), key=len)
-        logs[group] = all(h == hists[-1][: len(h)] for h in hists)  # each a prefix of the longest
+        hists = sorted(
+            (getattr(net.nodes[u], "history", []) for u in uids if u in net.alive),
+            key=len,
+        )
+        logs[group] = all(
+            h == hists[-1][: len(h)] for h in hists
+        )  # each a prefix of the longest
     return {
         "mode": mode,
         "finished": finished,
         "requests": len(latencies),
         "mean_ms": 1000 * statistics.fmean(latencies) if latencies else None,
-        "p99_ms": 1000 * latencies[int(0.99 * (len(latencies) - 1))] if latencies else None,
-        "throughput": len(latencies) / elapsed if elapsed > 0 else 0.0,  # requests per simulated second
+        "p99_ms": 1000 * latencies[int(0.99 * (len(latencies) - 1))]
+        if latencies
+        else None,
+        "throughput": len(latencies) / elapsed
+        if elapsed > 0
+        else 0.0,  # requests per simulated second
         "messages": net.stats.sent,
         "per_request": net.stats.sent / done,
         "paxos_per_request": paxos / done,  # Prepare, Accept, Accepted, Heartbeat, ...
@@ -236,7 +266,11 @@ ROWS = [
 
 def change(base, opt) -> str:
     """Optimized relative to baseline, in percent."""
-    if isinstance(base, bool) or not isinstance(base, (int, float)) or not isinstance(opt, (int, float)):
+    if (
+        isinstance(base, bool)
+        or not isinstance(base, (int, float))
+        or not isinstance(opt, (int, float))
+    ):
         return ""
     if base == 0:
         return "" if opt == 0 else "new"
@@ -252,7 +286,11 @@ def print_reports(name: str, reports: list[dict]) -> None:
     compare = [r["mode"] for r in reports] == MODES
     w = 14
     print(f"== {name}")
-    print(f"{'':22}" + "".join(f"{r['mode']:>{w}}" for r in reports) + (f"{'change':>{w}}" if compare else ""))
+    print(
+        f"{'':22}"
+        + "".join(f"{r['mode']:>{w}}" for r in reports)
+        + (f"{'change':>{w}}" if compare else "")
+    )
     for label, metric, fmt in ROWS:
         values = [metric(r) for r in reports]
         cells = ["-" if v is None else fmt(v) for v in values]
@@ -268,20 +306,43 @@ def print_reports(name: str, reports: list[dict]) -> None:
 def print_summary(results: dict[str, list[dict]]) -> None:
     """One line per scenario: what optimized changes against baseline."""
     w = 14
-    cols = [("mean latency", "mean_ms"), ("p99 latency", "p99_ms"), ("throughput", "throughput"),
-            ("msgs / req", "per_request"), ("paxos / req", "paxos_per_request")]
+    cols = [
+        ("mean latency", "mean_ms"),
+        ("p99 latency", "p99_ms"),
+        ("throughput", "throughput"),
+        ("msgs / req", "per_request"),
+        ("paxos / req", "paxos_per_request"),
+    ]
     print("== summary: optimized vs. baseline")
-    print(f"{'scenario':22}" + "".join(f"{c:>{w}}" for c, _ in cols) + f"{'all agree':>{w}}")
+    print(
+        f"{'scenario':22}"
+        + "".join(f"{c:>{w}}" for c, _ in cols)
+        + f"{'all agree':>{w}}"
+    )
     for name, (base, opt) in results.items():
-        ok = all(all(r["consistent"].values()) and all(r["logs"].values()) and r["finished"] for r in (base, opt))
-        print(f"{name:22}" + "".join(f"{change(base[k], opt[k]) or '-':>{w}}" for _, k in cols)
-              + f"{'yes' if ok else 'NO':>{w}}")
+        ok = all(
+            all(r["consistent"].values()) and all(r["logs"].values()) and r["finished"]
+            for r in (base, opt)
+        )
+        print(
+            f"{name:22}"
+            + "".join(f"{change(base[k], opt[k]) or '-':>{w}}" for _, k in cols)
+            + f"{'yes' if ok else 'NO':>{w}}"
+        )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("scenario", nargs="*", help="names under scenarios/ or paths to config.py files (default: all)")
-    parser.add_argument("--mode", choices=[*MODES, "both"], default="both", help="default: both")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "scenario",
+        nargs="*",
+        help="names under scenarios/ or paths to config.py files (default: all)",
+    )
+    parser.add_argument(
+        "--mode", choices=[*MODES, "both"], default="both", help="default: both"
+    )
     parser.add_argument("--seed", type=int, help="override NETWORK['seed']")
     args = parser.parse_args()
 
