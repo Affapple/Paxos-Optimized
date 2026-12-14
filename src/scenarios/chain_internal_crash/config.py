@@ -41,11 +41,12 @@ WORKLOAD = {
     "clients": 1,
     "requests": 100,
     "start": 0.5,
-    "settle": 1.0,
+    "settle": 30.0,  # Simulated time for sequential gap fetching after replies.
     "limit": 60.0,
 }
 
 TIMING = {
+    "retain_results": True,  # Keep downstream replies throughout this restart test.
     "heartbeat": 0.05,
     "election_timeout": 0.3,
     "fetch_timeout": 0.2,
