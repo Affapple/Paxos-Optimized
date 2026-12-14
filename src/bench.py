@@ -36,6 +36,7 @@ import importlib.util
 import statistics
 from pathlib import Path
 from types import ModuleType
+from util import describe_architecture
 
 from network import Network, Process
 from protocol import PAXOS_MESSAGES, Reply, Request
@@ -282,10 +283,14 @@ def agree(r: dict, key: str = "consistent") -> str:
     return "yes" if not bad else "NO: " + ",".join(bad)
 
 
-def print_reports(name: str, reports: list[dict]) -> None:
+def print_reports(name: str, reports: list[dict], arch: list[str] = ()) -> None:
     compare = [r["mode"] for r in reports] == MODES
     w = 14
     print(f"== {name}")
+    for line in arch:
+        print(line)
+    if arch:
+        print()
     print(
         f"{'':22}"
         + "".join(f"{r['mode']:>{w}}" for r in reports)
@@ -352,7 +357,7 @@ def main() -> None:
     for name in names:
         sc = load_scenario(name)
         results[name] = [run(sc, m, args.seed) for m in modes]
-        print_reports(name, results[name])
+        print_reports(name, results[name], describe_architecture(sc))
     if len(modes) == 2 and len(results) > 1:
         print_summary(results)
 
